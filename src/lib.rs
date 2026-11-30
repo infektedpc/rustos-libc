@@ -1,7 +1,8 @@
 //! rustos-libc — the userspace runtime (libc) for RustOS.
 //!
-//! * `syscall` — raw syscall layer: the nine numbers (verified
-//!   against `rustos-process/src/syscall.rs`), the errno [`Error`]
+//! * `syscall` — raw syscall layer: the thirteen numbers
+//!   (re-exported from `rustos-syscall`, the single source of
+//!   truth — Batch 12), the errno [`Error`]
 //!   type, the [`SyscallBackend`] trait, [`RealBackend`] (the
 //!   x86_64 `syscall` instruction — the default backend since
 //!   Batch 11 wired the kernel's MSR entry), [`Int80Backend`]
@@ -66,7 +67,8 @@ pub use start::{heap_free_bytes, heap_ready, init_runtime, start, StartInfo};
 pub use syscall::{
     check, Error, Int80Backend, MockBackend, RealBackend, Result, SyscallBackend, default_backend,
     SyscallCall, ALL_SYSCALLS, FD_STDERR, FD_STDIN, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID,
-    SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME,
+    SYS_WAIT, SYS_WRITE, SYS_YIELD,
 };
 
 /// Convenience re-exports so userspace programs need only this

@@ -26,5 +26,13 @@ global-allocator = []
 # real programs use [`RealBackend`].
 int80-backend = []
 
+[dependencies]
+# The syscall ABI (numbers, errnos, names): the single source of
+# truth, shared with the kernel and rustos-process (Batch 12).
+rustos-syscall = { path = "../rustos-syscall" }
+# The IPC message length cap, for the `msg_send` wrapper's
+# client-side validation (Batch 12).
+rustos-ipc = { path = "../rustos-ipc" }
+
 [profile.dev]
 panic = "abort"

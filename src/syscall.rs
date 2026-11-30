@@ -1,7 +1,8 @@
 //! Raw syscall layer for RustOS userspace.
 //!
-//! Syscall numbers and the error convention **must match
-//! `rustos-process/src/syscall.rs` exactly** (verified firsthand):
+//! Syscall numbers and the error convention come from
+//! `rustos-syscall` (the single source of truth, shared with
+//! the kernel and `rustos-process` — Batch 12):
 //!
 //! | number | name   | signature |
 //! |--------|--------|-----------|
@@ -15,6 +16,9 @@
 //! | 60     | exit   | `exit(code)` — never returns |
 //! | 61     | wait   | `wait(pid)` |
 //! | 1000   | uptime | `uptime()` -> ms since boot (RustOS-private) |
+//! | 1001   | msg_send | `msg_send(dst_pid, buf, len)` (Batch 12) |
+//! | 1002   | msg_recv | `msg_recv(buf, len)` — blocks (Batch 12) |
+//! | 1003   | msg_try_recv | `msg_try_recv(buf, len)` — `-EAGAIN` (Batch 12) |
 //!
 //! The kernel returns a negative errno (`-9`, `-22`, `-38`, …) on
 //! error; [`Error::from_raw`] turns that into a typed error and the
@@ -30,68 +34,16 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-/// read(fd, buf, len) -> bytes read, or negative errno.
-pub const SYS_READ: u64 = 0;
-/// write(fd, buf, len) -> bytes written, or negative errno.
-pub const SYS_WRITE: u64 = 1;
-/// open(path, flags) -> fd, or negative errno.
-pub const SYS_OPEN: u64 = 2;
-/// close(fd) -> 0, or negative errno.
-pub const SYS_CLOSE: u64 = 3;
-/// yield() -> 0. Voluntarily give up the CPU.
-pub const SYS_YIELD: u64 = 24;
-/// getpid() -> pid.
-pub const SYS_GETPID: u64 = 39;
-/// spawn(path, argv_ptr, argc) -> new pid, or negative errno.
-pub const SYS_SPAWN: u64 = 57;
-/// exit(code) -> never returns.
-pub const SYS_EXIT: u64 = 60;
-/// wait(pid) -> exit code, or negative errno; blocks if not exited.
-pub const SYS_WAIT: u64 = 61;
-
-/// uptime() -> milliseconds since boot. RustOS-private number 1000
-/// (see `rustos-process/src/syscall.rs`): the low numbers are
-/// Linux's and Linux has no uptime syscall. Added in Batch 9 for
-/// the userspace shell's `uptime` builtin.
-pub const SYS_UPTIME: u64 = 1000;
-
-/// Standard file descriptors.
-pub const FD_STDIN: u64 = 0;
-/// Standard file descriptors.
-pub const FD_STDOUT: u64 = 1;
-/// Standard file descriptors.
-pub const FD_STDERR: u64 = 2;
-
-/// Human-readable name for a syscall number, or "unknown".
-pub fn syscall_name(n: u64) -> &'static str {
-    match n {
-        SYS_READ => "read",
-        SYS_WRITE => "write",
-        SYS_OPEN => "open",
-        SYS_CLOSE => "close",
-        SYS_YIELD => "yield",
-        SYS_GETPID => "getpid",
-        SYS_SPAWN => "spawn",
-        SYS_EXIT => "exit",
-        SYS_WAIT => "wait",
-        SYS_UPTIME => "uptime",
-        _ => "unknown",
-    }
-}
-
-/// All defined syscalls, in number order.
-pub const ALL_SYSCALLS: &[(u64, &str)] = &[
-    (SYS_READ, "read"),
-    (SYS_WRITE, "write"),
-    (SYS_OPEN, "open"),
-    (SYS_CLOSE, "close"),
-    (SYS_YIELD, "yield"),
-    (SYS_GETPID, "getpid"),
-    (SYS_SPAWN, "spawn"),
-    (SYS_EXIT, "exit"),
-    (SYS_WAIT, "wait"),
-    (SYS_UPTIME, "uptime"),
-];
+/// Syscall numbers, fds, errnos, and names — re-exported from
+/// `rustos-syscall`, the single source of truth shared with the
+/// kernel and `rustos-process` (Batch 12). A second definition
+/// here is how a drift silently breaks every userspace program.
+pub use rustos_syscall::{
+    syscall_name, ALL_SYSCALLS, ERR_AGAIN, ERR_BADF, ERR_FAULT, ERR_INVAL, ERR_NOSYS, ERR_SRCH,
+    FD_STDERR, FD_STDIN, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_MSG_RECV,
+    SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME, SYS_WAIT,
+    SYS_WRITE, SYS_YIELD,
+};
 
 /// A kernel error, as a positive errno number (Linux-compatible).
 /// The kernel itself returns the negative of this value; see
@@ -120,6 +72,9 @@ impl Error {
     pub const NOSYS: Error = Error(38);
     /// ECHILD: no child processes.
     pub const CHILD: Error = Error(10);
+    /// ESRCH: no such process (a `msg_send` to an unknown or dead
+    /// pid — Batch 12).
+    pub const SRCH: Error = Error(3);
     /// ENAMETOOLONG: file name too long.
     pub const NAMETOOLONG: Error = Error(36);
 
@@ -146,6 +101,7 @@ impl Error {
     pub fn name(self) -> &'static str {
         match self.0 {
             2 => "ENOENT",
+            3 => "ESRCH",
             4 => "EINTR",
             5 => "EIO",
             9 => "EBADF",
@@ -330,7 +286,10 @@ impl SyscallCall {
 /// the path of `open` calls into [`Self::open_paths`], and the path
 /// and arguments of `spawn` calls into [`Self::spawns`], so tests can
 /// assert on what a program passed without dereferencing pointers
-/// that died with the caller's stack frame.
+/// that died with the caller's stack frame. IPC is captured the same
+/// way: `msg_send` payloads land in [`Self::ipc_sent`], and
+/// [`Self::push_ipc`] queues messages for `msg_recv` /
+/// `msg_try_recv` to deliver (mirroring [`Self::stdin`] for reads).
 pub struct MockBackend {
     /// Every call made, in order.
     pub calls: Vec<SyscallCall>,
@@ -340,6 +299,8 @@ pub struct MockBackend {
     pub open_paths: Vec<Vec<u8>>,
     /// `(path, argv)` passed to `SYS_SPAWN` (without NULs).
     pub spawns: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+    /// `(dst_pid, payload)` passed to `SYS_MSG_SEND`.
+    pub ipc_sent: Vec<(u32, Vec<u8>)>,
     /// Return value used when the scripted queue is empty.
     pub default_return: i64,
     returns: VecDeque<i64>,
@@ -351,6 +312,13 @@ pub struct MockBackend {
     /// return (or `default_return`) comes back and nothing is
     /// written into the caller's buffer.
     pub stdin: VecDeque<u8>,
+    /// Messages waiting in this task's mailbox, for `SYS_MSG_RECV`
+    /// / `SYS_MSG_TRY_RECV`. When non-empty a receive delivers the
+    /// oldest whole message (if it fits the caller's buffer) and
+    /// returns its length, ignoring the scripted return — same
+    /// rule as [`Self::stdin`]. When empty, a receive behaves
+    /// exactly as before (scripted return, nothing written).
+    pub ipc_inbox: VecDeque<Vec<u8>>,
 }
 
 impl MockBackend {
@@ -360,15 +328,23 @@ impl MockBackend {
             output: Vec::new(),
             open_paths: Vec::new(),
             spawns: Vec::new(),
+            ipc_sent: Vec::new(),
             default_return: 0,
             returns: VecDeque::new(),
             stdin: VecDeque::new(),
+            ipc_inbox: VecDeque::new(),
         }
     }
 
     /// Queue bytes for the next `SYS_READ` calls to deliver.
     pub fn push_input(&mut self, bytes: &[u8]) {
         self.stdin.extend(bytes.iter().copied());
+    }
+
+    /// Queue one message for the next `SYS_MSG_RECV` /
+    /// `SYS_MSG_TRY_RECV` calls to deliver.
+    pub fn push_ipc(&mut self, msg: &[u8]) {
+        self.ipc_inbox.push_back(msg.to_vec());
     }
 
     /// Queue one return value for the next call.
@@ -403,7 +379,9 @@ impl MockBackend {
         self.output.clear();
         self.open_paths.clear();
         self.spawns.clear();
+        self.ipc_sent.clear();
         self.stdin.clear();
+        self.ipc_inbox.clear();
     }
 }
 
@@ -453,6 +431,23 @@ impl SyscallBackend for MockBackend {
             self.stdin.drain(..n);
             return n as i64;
         }
+        // Queued IPC messages take precedence for a receive:
+        // deliver the oldest whole message when it fits the
+        // caller's buffer (the kernel's whole-message rule — a
+        // too-small buffer is `-EINVAL` and the message stays
+        // queued), ignoring the scripted return for that call.
+        // An empty inbox leaves the old behaviour untouched.
+        if (number == SYS_MSG_RECV || number == SYS_MSG_TRY_RECV) && !self.ipc_inbox.is_empty()
+        {
+            let msg_len = self.ipc_inbox[0].len();
+            if msg_len > a1 as usize {
+                return ERR_INVAL;
+            }
+            let msg = self.ipc_inbox.pop_front().expect("inbox was non-empty");
+            let buf = unsafe { core::slice::from_raw_parts_mut(a0 as *mut u8, msg.len()) };
+            buf.copy_from_slice(&msg);
+            return msg.len() as i64;
+        }
         let ret = self.returns.pop_front().unwrap_or(self.default_return);
         // Capture stdout/stderr writes so tests can read what the
         // program printed. `a1`/`a2` are a live pointer/length into
@@ -477,6 +472,14 @@ impl SyscallBackend for MockBackend {
             }
             self.spawns.push((path, args));
         }
+        // Capture `msg_send` payloads so tests can assert on what
+        // a program sent, and to whom — recorded regardless of the
+        // return value, like `open`/`spawn` above.
+        if number == SYS_MSG_SEND {
+            let n = (a2 as usize).min(1024);
+            let bytes = unsafe { core::slice::from_raw_parts(a1 as *const u8, n) };
+            self.ipc_sent.push((a0 as u32, bytes.to_vec()));
+        }
         ret
     }
 }
@@ -497,7 +500,11 @@ mod tests {
         assert_eq!(SYS_EXIT, 60);
         assert_eq!(SYS_WAIT, 61);
         assert_eq!(SYS_UPTIME, 1000);
-        assert_eq!(ALL_SYSCALLS.len(), 10);
+        // Batch 12: IPC takes the next three private slots.
+        assert_eq!(SYS_MSG_SEND, 1001);
+        assert_eq!(SYS_MSG_RECV, 1002);
+        assert_eq!(SYS_MSG_TRY_RECV, 1003);
+        assert_eq!(ALL_SYSCALLS.len(), 13);
         let mut prev = 0u64;
         for (i, (n, name)) in ALL_SYSCALLS.iter().enumerate() {
             assert_eq!(syscall_name(*n), *name);
@@ -581,6 +588,59 @@ mod tests {
         // Int80Backend and this test does not apply.)
         fn takes_real(_: RealBackend) {}
         takes_real(default_backend());
+    }
+
+    #[test]
+    fn mock_ipc_send_is_captured_and_recv_delivers_queued_messages() {
+        // `msg_send` records (dst pid, payload) regardless of the
+        // return value; a queued message is delivered whole by
+        // `msg_recv`/`msg_try_recv`, ignoring the scripted return.
+        let mut m = MockBackend::new();
+        // Two scripted -ESRCH values: the first is consumed by
+        // the `msg_send` itself (its return is not asserted), the
+        // second by the empty-inbox `msg_try_recv` below. The
+        // inbox delivery in between ignores the scripted queue.
+        m.push_returns(&[-3, -3]);
+        m.push_ipc(b"hello ipc");
+        let msg = b"hi shell";
+        m.syscall(
+            SYS_MSG_SEND,
+            3,
+            msg.as_ptr() as u64,
+            msg.len() as u64,
+        );
+        assert_eq!(m.ipc_sent, vec![(3, b"hi shell".to_vec())]);
+        // The queued message arrives whole, even though the next
+        // scripted return is -ESRCH (it stays queued for the
+        // empty-inbox call below).
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            m.syscall(SYS_MSG_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0),
+            9
+        );
+        assert_eq!(&buf[..9], b"hello ipc");
+        // Inbox empty now: the scripted -ESRCH comes back, and
+        // the buffer is untouched.
+        buf[0] = 0;
+        assert_eq!(
+            m.syscall(SYS_MSG_TRY_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0),
+            -3
+        );
+        assert_eq!(buf[0], 0);
+        // A too-small buffer is -EINVAL and the message stays
+        // queued for a bigger buffer.
+        m.push_ipc(b"hello ipc");
+        let mut small = [0u8; 3];
+        assert_eq!(
+            m.syscall(SYS_MSG_RECV, small.as_mut_ptr() as u64, small.len() as u64, 0),
+            -22
+        );
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            m.syscall(SYS_MSG_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0),
+            9
+        );
+        assert_eq!(&buf[..9], b"hello ipc");
     }
 
     #[test]

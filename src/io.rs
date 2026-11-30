@@ -24,13 +24,26 @@
 //!   kernel blocks the caller until the child exits (its dispatch
 //!   returns `Blocked`), so from userspace this just looks like a
 //!   call that returns late.
+//! * `msg_send(dst_pid, buf, len)` — a0 = destination pid,
+//!   a1 = message pointer, a2 = length; returns bytes sent.
+//!   Unknown/dead pid: [`Error::SRCH`]; full mailbox:
+//!   [`Error::AGAIN`]; empty or over-long message:
+//!   [`Error::INVAL`] (rejected here, without trapping).
+//! * `msg_recv(buf, len)` — a0 = buffer pointer, a1 = length;
+//!   blocks until a message arrives, then returns bytes copied.
+//!   A buffer smaller than the queued message is [`Error::INVAL`]
+//!   and the message stays queued.
+//! * `msg_try_recv(buf, len)` — like `msg_recv`, but returns
+//!   [`Error::AGAIN`] at once when the mailbox is empty instead
+//!   of blocking.
 //!
 //! Negative returns are translated into [`Error`]; callers never see
 //! a raw negative number.
 
 use crate::syscall::{
     check, Error, Result, SyscallBackend, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID,
-    SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME,
+    SYS_WAIT, SYS_WRITE, SYS_YIELD,
 };
 
 /// `open` flags (Linux-compatible values).
@@ -183,6 +196,42 @@ impl<'a> Syscalls<'a> {
         Ok(check(self.raw(SYS_WAIT, pid as u64, 0, 0))? as i32)
     }
 
+    /// `msg_send(dst_pid, msg)`: send a message to another task's
+    /// mailbox. Returns the bytes sent. Empty messages and
+    /// messages over [`rustos_ipc::MAX_MSG_LEN`] bytes are
+    /// rejected with [`Error::INVAL`] without trapping (the kernel
+    /// would reject them the same way); an unknown or dead pid is
+    /// [`Error::SRCH`], a full mailbox is [`Error::AGAIN`].
+    pub fn msg_send(&mut self, dst_pid: u32, msg: &[u8]) -> Result<usize> {
+        if msg.is_empty() || msg.len() > rustos_ipc::MAX_MSG_LEN {
+            return Err(Error::INVAL);
+        }
+        let ret = self.raw(
+            SYS_MSG_SEND,
+            dst_pid as u64,
+            msg.as_ptr() as u64,
+            msg.len() as u64,
+        );
+        Ok(check(ret)? as usize)
+    }
+
+    /// `msg_recv(buf)`: block until a message arrives in this
+    /// task's mailbox, then copy it into `buf` and return the
+    /// byte count. A buffer smaller than the queued message is
+    /// [`Error::INVAL`] and the message stays queued.
+    pub fn msg_recv(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let ret = self.raw(SYS_MSG_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0);
+        Ok(check(ret)? as usize)
+    }
+
+    /// `msg_try_recv(buf)`: like `msg_recv`, but returns
+    /// [`Error::AGAIN`] at once when the mailbox is empty instead
+    /// of blocking.
+    pub fn msg_try_recv(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let ret = self.raw(SYS_MSG_TRY_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0);
+        Ok(check(ret)? as usize)
+    }
+
     /// `exit(code)`: the raw trap. Returns whatever the kernel
     /// returns — which should be "never", but a mock backend returns
     /// normally, so tests use this to assert on the trap itself.
@@ -217,8 +266,9 @@ fn nul_terminate(s: &str) -> Result<[u8; MAX_PATH_LEN + 1]> {
 mod tests {
     use super::*;
     use crate::syscall::{
-        MockBackend, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME,
-        SYS_WAIT, SYS_WRITE, SYS_YIELD,
+        MockBackend, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_MSG_RECV, SYS_MSG_SEND,
+        SYS_MSG_TRY_RECV, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
+        SYS_YIELD,
     };
 
     /// Run `f` against a fresh `Syscalls` over a mock with the given
@@ -337,6 +387,88 @@ mod tests {
         let (mock, r) = with_mock(&[], |sys| sys.spawn("/bin/x", &args));
         assert_eq!(r, Err(Error::INVAL));
         assert!(mock.calls.is_empty());
+    }
+
+    #[test]
+    fn msg_send_recv_try_recv() {
+        // `msg_send` traps (dst pid, pointer, length) and returns
+        // the bytes sent; `msg_recv` / `msg_try_recv` trap
+        // (pointer, length) and return the bytes copied. The mock
+        // delivers a queued message for the receives.
+        let mut mock = MockBackend::new();
+        mock.default_return = 4096;
+        mock.push_ipc(b"hello ipc");
+        // Script the send's return (the mock answers scripted /
+        // default values, not byte counts — the byte count is the
+        // kernel's answer on the real path).
+        mock.push_returns(&[8]);
+        let msg = b"hi shell";
+        let (sent, recvd, got) = {
+            let mut sys = Syscalls::new(&mut mock);
+            let sent = sys.msg_send(3, msg);
+            let mut buf = [0u8; 32];
+            let recvd = sys.msg_recv(&mut buf);
+            let got = match recvd {
+                Ok(n) => buf[..n].to_vec(),
+                Err(_) => Vec::new(),
+            };
+            // Inbox empty now: the mock answers its default_return
+            // for try_recv — the point here is only the trap's
+            // shape (the real kernel would answer -EAGAIN; that
+            // error path is covered by msg_try_recv_empty_is_eagain).
+            let mut buf2 = [0u8; 32];
+            let _ = sys.msg_try_recv(&mut buf2);
+            (sent, recvd, got)
+        };
+        assert_eq!(sent, Ok(8));
+        assert_eq!(recvd, Ok(9));
+        assert_eq!(got, b"hello ipc");
+        let sends = mock.calls_for(SYS_MSG_SEND);
+        assert_eq!(sends.len(), 1);
+        assert_eq!(
+            (sends[0].a0, sends[0].a1, sends[0].a2),
+            (3, msg.as_ptr() as u64, 8)
+        );
+        assert_eq!(mock.ipc_sent, vec![(3, b"hi shell".to_vec())]);
+        let recvs = mock.calls_for(SYS_MSG_RECV);
+        assert_eq!(recvs.len(), 1);
+        assert_eq!(recvs[0].a1, 32);
+        let tries = mock.calls_for(SYS_MSG_TRY_RECV);
+        assert_eq!(tries.len(), 1);
+        assert_eq!(tries[0].a1, 32);
+    }
+
+    #[test]
+    fn msg_send_rejects_empty_and_overlong_without_trapping() {
+        // The wrapper validates locally (like `open`'s path
+        // length and `spawn`'s argc): no trap for a message the
+        // kernel would reject anyway.
+        let long = [b'x'; rustos_ipc::MAX_MSG_LEN + 1];
+        // Script the valid send's return: the first two calls
+        // never trap, so the one queued value goes to the third.
+        let (mock, r) = with_mock(&[8], |sys| {
+            (
+                sys.msg_send(3, b""),
+                sys.msg_send(3, &long),
+                sys.msg_send(3, b"ok"),
+            )
+        });
+        assert_eq!(r, (Err(Error::INVAL), Err(Error::INVAL), Ok(8)));
+        // Only the valid send trapped.
+        assert_eq!(mock.calls_for(SYS_MSG_SEND).len(), 1);
+        assert_eq!(mock.ipc_sent.len(), 1);
+    }
+
+    #[test]
+    fn msg_try_recv_empty_is_eagain() {
+        // No queued message and a scripted -EAGAIN: the error
+        // surfaces as typed `Error::AGAIN`.
+        let (mock, r) = with_mock(&[-11], |sys| {
+            let mut buf = [0u8; 32];
+            sys.msg_try_recv(&mut buf)
+        });
+        assert_eq!(r, Err(Error::AGAIN));
+        assert_eq!(mock.calls_for(SYS_MSG_TRY_RECV).len(), 1);
     }
 
     #[test]
