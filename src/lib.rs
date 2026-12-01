@@ -62,13 +62,13 @@ pub mod syscall;
 pub use crate::heap::{init_heap, Heap, RustosAlloc, ALLOCATOR};
 pub use file::{File, FileWriter};
 pub use fmt::{format_printf, printf_to, IntoPrintfArg, PrintfArg};
-pub use io::{Syscalls, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
+pub use io::{Syscalls, O_APPEND, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
 pub use start::{heap_free_bytes, heap_ready, init_runtime, start, StartInfo};
 pub use syscall::{
     check, Error, Int80Backend, MockBackend, RealBackend, Result, SyscallBackend, default_backend,
     SyscallCall, ALL_SYSCALLS, FD_STDERR, FD_STDIN, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID,
-    SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME,
-    SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_PING, SYS_READ, SYS_SPAWN,
+    SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
 };
 
 /// Convenience re-exports so userspace programs need only this

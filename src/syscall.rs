@@ -39,10 +39,12 @@ use alloc::vec::Vec;
 /// kernel and `rustos-process` (Batch 12). A second definition
 /// here is how a drift silently breaks every userspace program.
 pub use rustos_syscall::{
-    syscall_name, ALL_SYSCALLS, ERR_AGAIN, ERR_BADF, ERR_FAULT, ERR_INVAL, ERR_NOSYS, ERR_SRCH,
-    FD_STDERR, FD_STDIN, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_MSG_RECV,
-    SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME, SYS_WAIT,
-    SYS_WRITE, SYS_YIELD,
+    syscall_name, ALL_SYSCALLS, ERR_AGAIN, ERR_BADF, ERR_FAULT, ERR_HOSTUNREACH, ERR_INVAL,
+    ERR_IO, ERR_ISDIR, ERR_MFILE, ERR_NOENT, ERR_NOSPC, ERR_NOSYS, ERR_NOTDIR, ERR_SRCH,
+    ERR_TIMEDOUT, FD_STDERR, FD_STDIN, FD_STDOUT, O_APPEND, O_CREAT, O_DIRECTORY, O_RDONLY,
+    O_RDWR, O_TRUNC, O_WRONLY, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_MSG_RECV, SYS_MSG_SEND,
+    SYS_MSG_TRY_RECV, SYS_OPEN, SYS_PING, SYS_READ, SYS_SPAWN, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
+    SYS_YIELD,
 };
 
 /// A kernel error, as a positive errno number (Linux-compatible).
@@ -54,6 +56,12 @@ pub struct Error(pub i64);
 impl Error {
     /// ENOENT: no such file or directory.
     pub const NOENT: Error = Error(2);
+    /// ENOTDIR: not a directory (Batch 14).
+    pub const NOTDIR: Error = Error(20);
+    /// EISDIR: is a directory (Batch 14).
+    pub const ISDIR: Error = Error(21);
+    /// EMFILE: too many open files (Batch 14).
+    pub const MFILE: Error = Error(24);
     /// EINTR: interrupted system call.
     pub const INTR: Error = Error(4);
     /// EIO: I/O error.
@@ -68,8 +76,20 @@ impl Error {
     pub const FAULT: Error = Error(14);
     /// EINVAL: invalid argument.
     pub const INVAL: Error = Error(22);
+    /// ENOSPC: no space left on device (Batch 15: the writable
+    /// disk fs is the first path that can fill up).
+    pub const NOSPC: Error = Error(28);
+    /// EFBIG: file too large (Batch 15: a `write` past rustfs's
+    /// 48 KiB per-file cap).
+    pub const FBIG: Error = Error(27);
     /// ENOSYS: unknown syscall.
     pub const NOSYS: Error = Error(38);
+    /// ETIMEDOUT: connection timed out (Phase 7: the ICMP echo
+    /// request was never answered).
+    pub const TIMEDOUT: Error = Error(110);
+    /// EHOSTUNREACH: no route to host (Phase 7: the ARP request
+    /// was never answered).
+    pub const HOSTUNREACH: Error = Error(113);
     /// ECHILD: no child processes.
     pub const CHILD: Error = Error(10);
     /// ESRCH: no such process (a `msg_send` to an unknown or dead
@@ -109,9 +129,16 @@ impl Error {
             11 => "EAGAIN",
             12 => "ENOMEM",
             14 => "EFAULT",
+            20 => "ENOTDIR",
+            21 => "EISDIR",
             22 => "EINVAL",
+            24 => "EMFILE",
+            27 => "EFBIG",
+            28 => "ENOSPC",
             36 => "ENAMETOOLONG",
             38 => "ENOSYS",
+            110 => "ETIMEDOUT",
+            113 => "EHOSTUNREACH",
             _ => "EUNKNOWN",
         }
     }
@@ -240,6 +267,50 @@ impl SyscallBackend for Int80Backend {
     }
 }
 
+/// The `ecall` backend (Phase 3 of the RISC-V port): the trap a
+/// RISC-V userspace program issues to reach the kernel.
+///
+/// `a7` = number, `a0`/`a1`/`a2` = args, result in `a0` — the
+/// convention the kernel's trap frame already pins
+/// (`rustos-kernel/src/arch/riscv64/frame.rs`: `a7` is `regs[17]`,
+/// the args are `regs[10..16]`, the return goes back in
+/// `regs[10]`). The kernel's trap entry saves and restores every
+/// other register, so only `a0` changes across the call from the
+/// program's point of view; there are no clobbers to declare.
+///
+/// On non-riscv64 targets there is no `ecall` to issue and every
+/// call returns `ERR_NOSYS` (`-38`), the same fallback shape as
+/// the other backends.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EcallBackend;
+
+#[cfg(target_arch = "riscv64")]
+fn raw_ecall(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            inlateout("a0") a0 as i64 => ret,
+            in("a1") a1,
+            in("a2") a2,
+            in("a7") number,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+fn raw_ecall(_number: u64, _a0: u64, _a1: u64, _a2: u64) -> i64 {
+    Error::NOSYS.as_negative()
+}
+
+impl SyscallBackend for EcallBackend {
+    fn syscall(&mut self, number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+        raw_ecall(number, a0, a1, a2)
+    }
+}
+
 /// The default backend for a real RustOS program: [`RealBackend`]
 /// (the `syscall` instruction) since Batch 11, when the kernel
 /// wired the MSR entry. Enable the `int80-backend` feature and
@@ -248,7 +319,7 @@ impl SyscallBackend for Int80Backend {
 /// which trap instruction the program issues. Programs should
 /// call this, not construct either backend directly, so the
 /// choice stays in one place.
-#[cfg(feature = "int80-backend")]
+#[cfg(all(feature = "int80-backend", not(target_arch = "riscv64")))]
 pub fn default_backend() -> Int80Backend {
     Int80Backend
 }
@@ -260,9 +331,19 @@ pub fn default_backend() -> Int80Backend {
 /// which trap instruction the program issues. Programs should
 /// call this, not construct either backend directly, so the
 /// choice stays in one place.
-#[cfg(not(feature = "int80-backend"))]
+#[cfg(all(not(feature = "int80-backend"), not(target_arch = "riscv64")))]
 pub fn default_backend() -> RealBackend {
     RealBackend
+}
+/// The default backend for a RISC-V RustOS program:
+/// [`EcallBackend`] (Phase 3 of the RISC-V port). The
+/// `int80-backend` feature is x86-only and is ignored here — there
+/// is no `int 0x80` on RISC-V, and the kernel serves `ecall`
+/// through the same dispatcher as the x86 entries, so the choice
+/// stays in one place: programs call this, not a backend directly.
+#[cfg(target_arch = "riscv64")]
+pub fn default_backend() -> EcallBackend {
+    EcallBackend
 }
 
 /// One recorded raw syscall: number + three arguments.
@@ -319,6 +400,26 @@ pub struct MockBackend {
     /// rule as [`Self::stdin`]. When empty, a receive behaves
     /// exactly as before (scripted return, nothing written).
     pub ipc_inbox: VecDeque<Vec<u8>>,
+    /// Queued returns for `SYS_OPEN` (Batch 14): when non-empty an
+    /// open pops the front value as its fd (or negative errno)
+    /// instead of the scripted/default return, so a test can make
+    /// `open` fail while writes still answer `default_return`.
+    /// Empty means the old behaviour (scripted return, path
+    /// recorded in [`Self::open_paths`]).
+    pub open_fds: VecDeque<i64>,
+    /// Queued file reads for `SYS_READ` on fd != stdin (Batch 14):
+    /// each entry is one `read` call's result — `Ok(chunk)` delivers
+    /// the bytes (up to `len`, the rest stays queued for the next
+    /// read) or `Err(errno)` returns the negative errno. Once a test
+    /// has pushed any entry, file reads never touch the scripted
+    /// queue: an empty queue is EOF (0), matching the kernel's
+    /// streaming `read`. Tests that never push keep the old
+    /// behaviour exactly (scripted return, nothing written).
+    pub file_reads: VecDeque<core::result::Result<Vec<u8>, i64>>,
+    /// True once a test has pushed a file read (see
+    /// [`Self::file_reads`]): distinguishes "queue drained, EOF"
+    /// from "never used, old behaviour".
+    file_reads_active: bool,
 }
 
 impl MockBackend {
@@ -333,6 +434,9 @@ impl MockBackend {
             returns: VecDeque::new(),
             stdin: VecDeque::new(),
             ipc_inbox: VecDeque::new(),
+            open_fds: VecDeque::new(),
+            file_reads: VecDeque::new(),
+            file_reads_active: false,
         }
     }
 
@@ -345,6 +449,26 @@ impl MockBackend {
     /// `SYS_MSG_TRY_RECV` calls to deliver.
     pub fn push_ipc(&mut self, msg: &[u8]) {
         self.ipc_inbox.push_back(msg.to_vec());
+    }
+
+    /// Queue one `SYS_OPEN` result: an fd (>= 3) or a negative
+    /// errno. See [`Self::open_fds`].
+    pub fn push_open_fd(&mut self, fd_or_errno: i64) {
+        self.open_fds.push_back(fd_or_errno);
+    }
+
+    /// Queue one file-read chunk for the next `SYS_READ` on a
+    /// file fd. See [`Self::file_reads`].
+    pub fn push_file_read(&mut self, chunk: &[u8]) {
+        self.file_reads_active = true;
+        self.file_reads.push_back(Ok(chunk.to_vec()));
+    }
+
+    /// Queue one file-read error for the next `SYS_READ` on a file
+    /// fd: `errno` is the negative value the kernel returns.
+    pub fn push_file_read_error(&mut self, errno: i64) {
+        self.file_reads_active = true;
+        self.file_reads.push_back(Err(errno));
     }
 
     /// Queue one return value for the next call.
@@ -382,6 +506,9 @@ impl MockBackend {
         self.ipc_sent.clear();
         self.stdin.clear();
         self.ipc_inbox.clear();
+        self.open_fds.clear();
+        self.file_reads.clear();
+        self.file_reads_active = false;
     }
 }
 
@@ -431,6 +558,29 @@ impl SyscallBackend for MockBackend {
             self.stdin.drain(..n);
             return n as i64;
         }
+        // Queued file reads take precedence for a read on a file
+        // fd (Batch 14): deliver the front chunk (up to `len`,
+        // the rest stays queued), or the queued errno. Once a
+        // test has opted into the file model, a drained queue is
+        // EOF (0) — the scripted queue is never consulted for
+        // file reads, so a streaming `cat` terminates. Stdin and
+        // untouched fds keep the old behaviour below.
+        if number == SYS_READ && a0 != FD_STDIN && self.file_reads_active {
+            match self.file_reads.pop_front() {
+                Some(Ok(mut chunk)) => {
+                    let n = (a2 as usize).min(chunk.len());
+                    let buf = unsafe { core::slice::from_raw_parts_mut(a1 as *mut u8, n) };
+                    buf.copy_from_slice(&chunk[..n]);
+                    chunk.drain(..n);
+                    if !chunk.is_empty() {
+                        self.file_reads.push_front(Ok(chunk));
+                    }
+                    return n as i64;
+                }
+                Some(Err(e)) => return e,
+                None => return 0,
+            }
+        }
         // Queued IPC messages take precedence for a receive:
         // deliver the oldest whole message when it fits the
         // caller's buffer (the kernel's whole-message rule — a
@@ -448,7 +598,18 @@ impl SyscallBackend for MockBackend {
             buf.copy_from_slice(&msg);
             return msg.len() as i64;
         }
-        let ret = self.returns.pop_front().unwrap_or(self.default_return);
+        // A queued open result takes precedence for `SYS_OPEN`
+        // only (Batch 14); every other call uses the scripted
+        // queue as before, so a queued fd is never consumed by a
+        // write that happens to come first.
+        let ret = if number == SYS_OPEN {
+            self.open_fds
+                .pop_front()
+                .or_else(|| self.returns.pop_front())
+                .unwrap_or(self.default_return)
+        } else {
+            self.returns.pop_front().unwrap_or(self.default_return)
+        };
         // Capture stdout/stderr writes so tests can read what the
         // program printed. `a1`/`a2` are a live pointer/length into
         // the caller's (host test) memory at this point, and only the
@@ -504,7 +665,9 @@ mod tests {
         assert_eq!(SYS_MSG_SEND, 1001);
         assert_eq!(SYS_MSG_RECV, 1002);
         assert_eq!(SYS_MSG_TRY_RECV, 1003);
-        assert_eq!(ALL_SYSCALLS.len(), 13);
+        // Phase 7 (RISC-V port): ping takes the next slot.
+        assert_eq!(SYS_PING, 1004);
+        assert_eq!(ALL_SYSCALLS.len(), 14);
         let mut prev = 0u64;
         for (i, (n, name)) in ALL_SYSCALLS.iter().enumerate() {
             assert_eq!(syscall_name(*n), *name);
@@ -532,6 +695,24 @@ mod tests {
         assert_eq!(Error(1234).name(), "EUNKNOWN");
         assert_eq!(check(-22), Err(Error::INVAL));
         assert_eq!(check(7), Ok(7));
+        // Batch 14: the file errors round-trip through the same
+        // typed mapping the kernel's new errnos use.
+        assert_eq!(Error::from_raw(ERR_NOENT), Some(Error::NOENT));
+        assert_eq!(Error::from_raw(ERR_NOTDIR), Some(Error::NOTDIR));
+        assert_eq!(Error::from_raw(ERR_ISDIR), Some(Error::ISDIR));
+        assert_eq!(Error::from_raw(ERR_MFILE), Some(Error::MFILE));
+        assert_eq!(Error::NOENT.name(), "ENOENT");
+        assert_eq!(Error::NOTDIR.name(), "ENOTDIR");
+        assert_eq!(Error::ISDIR.name(), "EISDIR");
+        assert_eq!(Error::MFILE.name(), "EMFILE");
+        // Phase 7: the ping errors round-trip the same way.
+        assert_eq!(Error::from_raw(ERR_TIMEDOUT), Some(Error::TIMEDOUT));
+        assert_eq!(Error::from_raw(ERR_HOSTUNREACH), Some(Error::HOSTUNREACH));
+        assert_eq!(Error::TIMEDOUT.name(), "ETIMEDOUT");
+        assert_eq!(Error::HOSTUNREACH.name(), "EHOSTUNREACH");
+        assert_eq!(Error::TIMEDOUT.as_negative(), -110);
+        assert_eq!(Error::HOSTUNREACH.as_negative(), -113);
+        assert_eq!(O_DIRECTORY, 0o200000);
     }
 
     #[test]
@@ -575,6 +756,71 @@ mod tests {
             && m.output.is_empty()
             && m.open_paths.is_empty()
             && m.spawns.is_empty());
+    }
+
+    #[test]
+    fn mock_file_reads_stream_chunks_then_eof() {
+        // Batch 14: the file model — queued chunks stream out of
+        // a file fd in order (a chunk bigger than the buffer is
+        // split across reads), then the drained queue is EOF (0),
+        // and a queued error comes back verbatim. Stdin keeps the
+        // old behaviour throughout.
+        let mut m = MockBackend::new();
+        m.default_return = 4096;
+        m.push_file_read(b"hello ");
+        m.push_file_read(b"world");
+        m.push_file_read_error(-9);
+        let mut buf = [0u8; 4];
+        let fd = 3u64;
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            let n = m.syscall(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64);
+            assert!(n >= 0);
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+        assert_eq!(out, b"hello world");
+        // The queued error comes back verbatim once the chunks
+        // drain — and only then is the queue EOF, staying EOF.
+        assert_eq!(m.syscall(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64), -9);
+        assert_eq!(m.syscall(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64), 0);
+        assert_eq!(m.syscall(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64), 0);
+        // The queued error is only reached after the chunks drain:
+        // re-queue it alone and it comes back at once.
+        let mut m2 = MockBackend::new();
+        m2.push_file_read_error(-9);
+        assert_eq!(
+            m2.syscall(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64),
+            -9
+        );
+        // And a test that never opts in keeps scripted returns.
+        let mut m3 = MockBackend::new();
+        m3.push_returns(&[5]);
+        assert_eq!(
+            m3.syscall(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64),
+            5
+        );
+    }
+
+    #[test]
+    fn mock_queued_open_fd_is_not_eaten_by_writes() {
+        // Batch 14: an open queued to fail (-2) still fails even
+        // when writes happen first — the queued fd is only
+        // consumed by an open, never by another call.
+        let mut m = MockBackend::new();
+        m.default_return = 4096;
+        m.push_open_fd(-2);
+        let msg = b"prompt";
+        assert_eq!(
+            m.syscall(SYS_WRITE, FD_STDOUT, msg.as_ptr() as u64, msg.len() as u64),
+            4096
+        );
+        let path = b"/nope\0";
+        assert_eq!(m.syscall(SYS_OPEN, path.as_ptr() as u64, 0, 0), -2);
+        assert_eq!(m.open_paths, vec![b"/nope".to_vec()]);
+        // The next open falls back to the scripted/default return.
+        m.push_open_fd(3);
+        assert_eq!(m.syscall(SYS_OPEN, path.as_ptr() as u64, 0, 0), 3);
+        assert_eq!(m.syscall(SYS_OPEN, path.as_ptr() as u64, 0, 0), 4096);
     }
 
     #[test]

@@ -92,8 +92,9 @@ pub unsafe fn init_runtime(info: StartInfo) -> bool {
 ///
 /// The exit goes through [`default_backend()`] — [`RealBackend`]
 /// since Batch 11 (the kernel wires the MSR entry), [`Int80Backend`]
-/// with the `int80-backend` feature. Before Batch 11 the exit had
-/// to go through `Int80Backend`: `RealBackend` issues the `syscall`
+/// with the `int80-backend` feature, [`EcallBackend`] on riscv64
+/// (Phase 3 of the RISC-V port). Before Batch 11 the exit had to
+/// go through `Int80Backend`: `RealBackend` issues the `syscall`
 /// instruction, which needs the MSR entry the kernel did not wire
 /// up — a program exiting through it would `#UD` instead of
 /// exiting.

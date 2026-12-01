@@ -42,22 +42,18 @@
 
 use crate::syscall::{
     check, Error, Result, SyscallBackend, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID,
-    SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME,
-    SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_PING, SYS_READ, SYS_SPAWN,
+    SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
 };
 
-/// `open` flags (Linux-compatible values).
-pub const O_RDONLY: u32 = 0;
-/// `open` flags (Linux-compatible values).
-pub const O_WRONLY: u32 = 1;
-/// `open` flags (Linux-compatible values).
-pub const O_RDWR: u32 = 2;
-/// `open` flags: create the file if it does not exist.
-pub const O_CREAT: u32 = 0o100;
-/// `open` flags: truncate the file to zero length.
-pub const O_TRUNC: u32 = 0o1000;
-/// `open` flags: all writes append at the end.
-pub const O_APPEND: u32 = 0o2000;
+/// `open` flags, re-exported from `rustos-syscall` (the single
+/// source of truth, Batch 14 — they lived here before, and a
+/// second definition is how a drift silently breaks `open`).
+/// `O_CREAT` / `O_TRUNC` / `O_APPEND` moved here from local
+/// definitions in Batch 15, for the same reason.
+pub use crate::syscall::{
+    O_APPEND, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+};
 
 /// Longest path (without the NUL) `open`/`spawn` will accept.
 /// Longer paths are rejected with [`Error::NAMETOOLONG`].
@@ -230,6 +226,19 @@ impl<'a> Syscalls<'a> {
     pub fn msg_try_recv(&mut self, buf: &mut [u8]) -> Result<usize> {
         let ret = self.raw(SYS_MSG_TRY_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0);
         Ok(check(ret)? as usize)
+    }
+
+    /// `ping(target)`: send one ICMP echo request to `target`
+    /// (four octets) and return the round-trip time in
+    /// milliseconds. RustOS-private syscall 1004 (Phase 7 of
+    /// the RISC-V port); the kernel owns the whole exchange
+    /// (ARP + ICMP) — userspace just asks for the RTT. No
+    /// network device is [`Error::NOSYS`], an unanswered ARP
+    /// request is [`Error::HOSTUNREACH`], an unanswered echo
+    /// request is [`Error::TIMEDOUT`].
+    pub fn ping(&mut self, target: [u8; 4]) -> Result<u64> {
+        let packed = u32::from_be_bytes(target) as u64;
+        Ok(check(self.raw(SYS_PING, packed, 0, 0))? as u64)
     }
 
     /// `exit(code)`: the raw trap. Returns whatever the kernel
@@ -469,6 +478,27 @@ mod tests {
         });
         assert_eq!(r, Err(Error::AGAIN));
         assert_eq!(mock.calls_for(SYS_MSG_TRY_RECV).len(), 1);
+    }
+
+    #[test]
+    fn ping_packs_the_target_big_endian_and_returns_the_rtt() {
+        // A scripted 3 ms reply: the target goes out as one
+        // big-endian u32 in a0, and the RTT comes back as u64.
+        let (mock, r) = with_mock(&[3], |sys| sys.ping([10, 0, 2, 2]));
+        assert_eq!(r, Ok(3));
+        let calls = mock.calls_for(SYS_PING);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].a0, 0x0a000202);
+        assert_eq!(calls[0].a1, 0);
+        assert_eq!(calls[0].a2, 0);
+    }
+
+    #[test]
+    fn ping_errors_surface_as_typed_errors() {
+        // -ENOSYS (no network) and -ETIMEDOUT (no echo reply).
+        let (mock, r) = with_mock(&[-38, -110], |sys| (sys.ping([10, 0, 2, 2]), sys.ping([10, 0, 2, 2])));
+        assert_eq!(r, (Err(Error::NOSYS), Err(Error::TIMEDOUT)));
+        assert_eq!(mock.calls_for(SYS_PING).len(), 2);
     }
 
     #[test]
