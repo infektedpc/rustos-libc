@@ -36,14 +36,56 @@
 //! * `msg_try_recv(buf, len)` — like `msg_recv`, but returns
 //!   [`Error::AGAIN`] at once when the mailbox is empty instead
 //!   of blocking.
+//! * `input_poll()` — a0 = buffer pointer, a1 = length (at least
+//!   one [`InputEvent`], 12 bytes); returns `Ok(Some(event))`
+//!   when one queued input event was delivered, `Ok(None)` when
+//!   the queue is empty (the kernel's `-EAGAIN`, mapped here so
+//!   a poll loop reads naturally), or an [`Error`] for anything
+//!   else. RustOS-private syscall 1005 (Desktop Phase 1): one
+//!   queue for keyboards and mice — the event's `kind` tag says
+//!   which device it came from. No input device is
+//!   [`Error::NOSYS`].
+//! * `fb_takeover()` — no arguments; registers this task as the
+//!   compositor (RustOS-private syscall 1006, Desktop Phase 2).
+//!   Only one compositor at a time: a second caller is
+//!   [`Error::BUSY`]; re-takeover by the registered compositor
+//!   succeeds. After takeover the kernel stops mirroring console
+//!   prints to the display.
+//! * `fb_blit(pixels, x, y, w, h)` — a0 = pixel buffer pointer,
+//!   a1 = buffer length in bytes, a2 = the rect packed by
+//!   [`pack_blit_rect`]; copies a Bgr rect (4 bytes/pixel,
+//!   row-major, caller stride == `w`) into the kernel
+//!   framebuffer at (`x`, `y`) and flushes it. Compositor-only
+//!   ([`Error::PERM`]), RustOS-private syscall 1007 (Desktop
+//!   Phase 2). A short buffer or an out-of-screen or oversize
+//!   rect is [`Error::INVAL`].
+//! * `surface_submit(id, x, y, w, h, z, pixels)` — a0 = id (0
+//!   allocates), a1 = the geometry packed by
+//!   [`pack_surface_geom`], a2 = pixel buffer pointer (exactly
+//!   `w*h*4` Bgr bytes — the length is implicit in the
+//!   geometry); returns the surface id. RustOS-private syscall
+//!   1008 (Desktop Phase 2). Oversize geometry is
+//!   [`Error::FBIG`], a full pool is [`Error::NOSPC`], another
+//!   task's id is [`Error::PERM`], an unknown id is
+//!   [`Error::SRCH`].
+//! * `surface_destroy(id)` — a0 = id; destroys your own surface.
+//!   RustOS-private syscall 1009 (Desktop Phase 2).
+//! * `surface_read(id, buf)` — a0 = id, a1 = buffer pointer,
+//!   a2 = buffer length; compositor-only read of one surface's
+//!   syscall 1010 (Desktop Phase 2). A zero-length buffer probes:
+//!   returns the total bytes the surface needs without copying.
+//!   A short buffer is [`Error::INVAL`], an unknown id is
+//!   [`Error::SRCH`].
 //!
 //! Negative returns are translated into [`Error`]; callers never see
 //! a raw negative number.
 
 use crate::syscall::{
-    check, Error, Result, SyscallBackend, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID,
-    SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_PING, SYS_READ, SYS_SPAWN,
-    SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    check, pack_blit_rect, pack_surface_geom, Error, InputEvent, Result, SyscallBackend,
+    TaskInfo, FD_STDOUT, INPUT_EVENT_LEN, MAX_SURFACE_H, MAX_SURFACE_W, SYS_CLOSE, SYS_EXIT, SYS_FB_BLIT,
+    SYS_FB_TAKEOVER, SYS_FOCUS_SET, SYS_GETPID, SYS_INPUT_POLL, SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV,
+    SYS_OPEN, SYS_PING, SYS_READ, SYS_SPAWN, SYS_SURFACE_DESTROY, SYS_SURFACE_READ,
+    SYS_SURFACE_SUBMIT, SYS_TASK_LIST, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
 };
 
 /// `open` flags, re-exported from `rustos-syscall` (the single
@@ -241,6 +283,178 @@ impl<'a> Syscalls<'a> {
         Ok(check(self.raw(SYS_PING, packed, 0, 0))? as u64)
     }
 
+    /// `input_poll()`: non-blocking poll for one queued input
+    /// event. Returns `Ok(Some(event))` when the kernel
+    /// delivered one (the event's `kind` tag says whether it
+    /// came from a keyboard or a mouse), `Ok(None)` when the
+    /// queue is empty — the kernel's `-EAGAIN`, mapped here so
+    /// a poll loop reads as "nothing yet, yield and retry" —
+    /// and any other error as-is (no input device is
+    /// [`Error::NOSYS`]). RustOS-private syscall 1005
+    /// (Desktop Phase 1). The kernel writes exactly one
+    /// [`InputEvent`] (12 bytes) into the stack buffer; on
+    /// x86 the kernel answers `-ENOSYS` (no virtio-input
+    /// there), so this degrades cleanly instead of trapping.
+    pub fn input_poll(&mut self) -> Result<Option<InputEvent>> {
+        let mut buf = [0u8; INPUT_EVENT_LEN];
+        let ret = self.raw(
+            SYS_INPUT_POLL,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            0,
+        );
+        match check(ret) {
+            Ok(1) => Ok(Some(InputEvent::from_bytes(&buf))),
+            Ok(_) => Ok(None),
+            Err(Error::AGAIN) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `fb_takeover()`: register this task as the compositor.
+    /// Returns `Ok(())` on success (including an idempotent
+    /// re-takeover by the registered compositor). A second
+    /// compositor is [`Error::BUSY`]; no GPU is
+    /// [`Error::NOSYS`]. RustOS-private syscall 1006 (Desktop
+    /// Phase 2).
+    pub fn fb_takeover(&mut self) -> Result<()> {
+        check(self.raw(SYS_FB_TAKEOVER, 0, 0, 0))?;
+        Ok(())
+    }
+
+    /// `fb_blit(pixels, x, y, w, h)`: copy a Bgr rect (4
+    /// bytes/pixel, row-major, caller stride == `w`) from
+    /// `pixels` into the kernel framebuffer at (`x`, `y`) and
+    /// flush that rect. Only the registered compositor may call
+    /// it ([`Error::PERM`]). The buffer must hold at least
+    /// `w*h*4` bytes — shorter is [`Error::INVAL`] without
+    /// trapping (the kernel would reject it the same way); a
+    /// zero-sized rect is [`Error::INVAL`] too. RustOS-private
+    /// syscall 1007 (Desktop Phase 2).
+    pub fn fb_blit(&mut self, pixels: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<()> {
+        if w == 0 || h == 0 {
+            return Err(Error::INVAL);
+        }
+        let need = (w as usize) * (h as usize) * 4;
+        if pixels.len() < need {
+            return Err(Error::INVAL);
+        }
+        check(self.raw(
+            SYS_FB_BLIT,
+            pixels.as_ptr() as u64,
+            pixels.len() as u64,
+            pack_blit_rect(x, y, w, h),
+        ))?;
+        Ok(())
+    }
+
+    /// `surface_submit(id, x, y, w, h, z, pixels)`: submit
+    /// pixels into the kernel surface relay pool. `id == 0`
+    /// allocates a new surface and returns its id; `id != 0`
+    /// updates the caller's OWN surface. `pixels` must hold
+    /// exactly `w*h*4` Bgr bytes — shorter is [`Error::INVAL`]
+    /// without trapping, and oversize geometry (`w` over
+    /// [`MAX_SURFACE_W`] or `h` over [`MAX_SURFACE_H`]) is
+    /// [`Error::FBIG`] without trapping (the kernel would reject
+    /// both the same way). A zero-sized surface is
+    /// [`Error::INVAL`]. RustOS-private syscall 1008 (Desktop
+    /// Phase 2).
+    pub fn surface_submit(
+        &mut self,
+        id: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        z: u32,
+        pixels: &[u8],
+    ) -> Result<u32> {
+        if w == 0 || h == 0 {
+            return Err(Error::INVAL);
+        }
+        if w > MAX_SURFACE_W || h > MAX_SURFACE_H {
+            return Err(Error::FBIG);
+        }
+        let need = (w as usize) * (h as usize) * 4;
+        if pixels.len() < need {
+            return Err(Error::INVAL);
+        }
+        let ret = check(self.raw(
+            SYS_SURFACE_SUBMIT,
+            id as u64,
+            pack_surface_geom(x, y, w, h, z),
+            pixels.as_ptr() as u64,
+        ))?;
+        Ok(ret as u32)
+    }
+
+    /// `surface_destroy(id)`: destroy the caller's own surface.
+    /// Unknown id is [`Error::SRCH`], another task's surface is
+    /// [`Error::PERM`]. RustOS-private syscall 1009 (Desktop
+    /// Phase 2).
+    pub fn surface_destroy(&mut self, id: u32) -> Result<()> {
+        check(self.raw(SYS_SURFACE_DESTROY, id as u64, 0, 0))?;
+        Ok(())
+    }
+
+    /// `surface_read(id, buf)`: compositor-only read of one
+    /// surface's header plus pixels into `buf`, returning the
+    /// bytes copied. A zero-length `buf` probes: it returns the
+    /// total bytes the surface needs (header + pixels) without
+    /// copying — the caller then reads with a big enough buffer.
+    /// A short buffer is [`Error::INVAL`] (the surface stays
+    /// queued for a bigger buffer, like a too-small `msg_recv`),
+    /// an unknown id is [`Error::SRCH`], a non-compositor is
+    /// [`Error::PERM`]. RustOS-private syscall 1010 (Desktop
+    /// Phase 2). The header is
+    /// [`crate::syscall::SurfaceHeader::from_bytes`] over the
+    /// first [`crate::syscall::SURFACE_HEADER_LEN`] bytes of `buf`.
+    pub fn surface_read(&mut self, id: u32, buf: &mut [u8]) -> Result<usize> {
+        let ret = self.raw(
+            SYS_SURFACE_READ,
+            id as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        );
+        Ok(check(ret)? as usize)
+    }
+
+    /// `focus_set(pid)`: set the keyboard-focus pid. After this,
+    /// keyboard events from `input_poll` go ONLY to `pid` — any
+    /// other caller gets `Ok(None)` without consuming the event
+    /// (the kernel's `-EAGAIN`, mapped here). `pid == 0` clears
+    /// the focus (back to the legacy Phase 1 behaviour: any
+    /// poller gets keyboard events). An unknown (or dead) pid is
+    /// [`Error::SRCH`]; no input routing is [`Error::NOSYS`].
+    /// Mouse events are not affected by focus (they go to the
+    /// framebuffer-takeover pid once one exists). RustOS-private
+    /// syscall 1011 (Desktop Phase 3). The terminal calls this
+    /// once at startup with its own pid; the compositor calls it
+    /// on a click, with the clicked surface's owner pid.
+    pub fn focus_set(&mut self, pid: u64) -> Result<()> {
+        check(self.raw(SYS_FOCUS_SET, pid, 0, 0))?;
+        Ok(())
+    }
+
+    /// `task_list(buf)`: fill `buf` with [`TaskInfo`] entries —
+    /// one per live userspace task, in pid order — and return how
+    /// many were written. A buffer holding no whole entry returns
+    /// `Ok(0)`, never an error; a buffer shorter than the live
+    /// task count returns as many entries as fit (the caller
+    /// re-polls with a bigger buffer when the count equals the
+    /// capacity). Kernel tasks (idle, workers) are not listed.
+    /// RustOS-private syscall 1012 (Desktop Phase 3): the
+    /// compositor's panel list.
+    pub fn task_list(&mut self, buf: &mut [TaskInfo]) -> Result<usize> {
+        let ret = self.raw(
+            SYS_TASK_LIST,
+            buf.as_mut_ptr() as u64,
+            (buf.len() * core::mem::size_of::<TaskInfo>()) as u64,
+            0,
+        );
+        Ok(check(ret)? as usize)
+    }
+
     /// `exit(code)`: the raw trap. Returns whatever the kernel
     /// returns — which should be "never", but a mock backend returns
     /// normally, so tests use this to assert on the trap itself.
@@ -275,9 +489,9 @@ fn nul_terminate(s: &str) -> Result<[u8; MAX_PATH_LEN + 1]> {
 mod tests {
     use super::*;
     use crate::syscall::{
-        MockBackend, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_MSG_RECV, SYS_MSG_SEND,
-        SYS_MSG_TRY_RECV, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
-        SYS_YIELD,
+        surface_read_size, MockBackend, SurfaceHeader, TaskInfo, SURFACE_HEADER_LEN, SYS_CLOSE, SYS_EXIT,
+        SYS_FOCUS_SET, SYS_GETPID, SYS_INPUT_POLL, SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN,
+        SYS_READ, SYS_SPAWN, SYS_TASK_LIST, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
     };
 
     /// Run `f` against a fresh `Syscalls` over a mock with the given
@@ -502,6 +716,39 @@ mod tests {
     }
 
     #[test]
+    fn input_poll_delivers_one_event() {
+        // A scripted 1 (one event delivered): the trap goes out
+        // as SYS_INPUT_POLL with a 12-byte buffer, and the
+        // result is Some(event). The mock backend never writes
+        // the buffer, so the event decodes as the zero event —
+        // the byte decoding itself is pinned in rustos-syscall's
+        // `input_event_bytes_round_trip`, not here.
+        let (mock, r) = with_mock(&[1], |sys| sys.input_poll());
+        assert_eq!(r, Ok(Some(InputEvent::default())));
+        let calls = mock.calls_for(SYS_INPUT_POLL);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].a1, INPUT_EVENT_LEN as u64);
+        assert_eq!(calls[0].a2, 0);
+    }
+
+    #[test]
+    fn input_poll_empty_is_none_not_an_error() {
+        // -EAGAIN (empty queue) maps to Ok(None) — a poll loop
+        // reads it as "nothing yet", not as a failure.
+        let (mock, r) = with_mock(&[-11], |sys| sys.input_poll());
+        assert_eq!(r, Ok(None));
+        assert_eq!(mock.calls_for(SYS_INPUT_POLL).len(), 1);
+    }
+
+    #[test]
+    fn input_poll_no_device_is_enosys() {
+        // -ENOSYS (no input device — the x86 answer) surfaces
+        // as the typed error, not as None.
+        let (_mock, r) = with_mock(&[-38], |sys| sys.input_poll());
+        assert_eq!(r, Err(Error::NOSYS));
+    }
+
+    #[test]
     fn wait_and_exit_raw() {
         let (mock, r) = with_mock(&[7, 0], |sys| (sys.wait(100), sys.exit_raw(3)));
         assert_eq!(r, (Ok(7), 0));
@@ -514,5 +761,212 @@ mod tests {
     fn wait_error_on_unknown_pid() {
         let (_mock, r) = with_mock(&[-9], |sys| sys.wait(999));
         assert_eq!(r, Err(Error::BADF));
+    }
+
+    #[test]
+    fn fb_takeover_traps_with_no_args() {
+        let (mock, r) = with_mock(&[0], |sys| sys.fb_takeover());
+        assert_eq!(r, Ok(()));
+        let call = mock.last_call().unwrap();
+        assert_eq!(call.number, SYS_FB_TAKEOVER);
+        assert_eq!((call.a0, call.a1, call.a2), (0, 0, 0));
+    }
+
+    #[test]
+    fn fb_takeover_busy_surfaces_as_typed_error() {
+        // -EBUSY (a second compositor): the typed error, not a
+        // success.
+        let (_mock, r) = with_mock(&[-16], |sys| sys.fb_takeover());
+        assert_eq!(r, Err(Error::BUSY));
+    }
+
+    #[test]
+    fn fb_blit_packs_the_rect_and_traps() {
+        // A 200x150 rect at (100, 100): the trap carries the
+        // pixel pointer, the byte length, and the packed rect.
+        let pixels = [0x11u8; 200 * 150 * 4];
+        let (mock, r) = with_mock(&[0], |sys| sys.fb_blit(&pixels, 100, 100, 200, 150));
+        assert_eq!(r, Ok(()));
+        let call = mock.last_call().unwrap();
+        assert_eq!(call.number, SYS_FB_BLIT);
+        assert_eq!(call.a0, pixels.as_ptr() as u64);
+        assert_eq!(call.a1, (200 * 150 * 4) as u64);
+        assert_eq!(call.a2, pack_blit_rect(100, 100, 200, 150));
+    }
+
+    #[test]
+    fn fb_blit_rejects_short_buffer_and_zero_rect_without_trapping() {
+        // A buffer shorter than w*h*4, and a zero-sized rect, are
+        // local -EINVAL — no trap for a rect the kernel would
+        // reject anyway.
+        let pixels = [0u8; 10];
+        let (mock, r) = with_mock(&[], |sys| {
+            (
+                sys.fb_blit(&pixels, 0, 0, 200, 150),
+                sys.fb_blit(&pixels, 0, 0, 0, 10),
+                sys.fb_blit(&pixels, 0, 0, 10, 0),
+            )
+        });
+        assert_eq!(r, (Err(Error::INVAL), Err(Error::INVAL), Err(Error::INVAL)));
+        assert!(mock.calls_for(SYS_FB_BLIT).is_empty());
+    }
+
+    #[test]
+    fn fb_blit_perm_surfaces_as_typed_error() {
+        // -EPERM (a non-compositor blitting): the typed error.
+        let pixels = [0u8; 4];
+        let (_mock, r) = with_mock(&[-1], |sys| sys.fb_blit(&pixels, 0, 0, 1, 1));
+        assert_eq!(r, Err(Error::PERM));
+    }
+
+    #[test]
+    fn surface_submit_allocates_and_packs_geometry() {
+        // id 0 allocates: the trap carries id 0, the packed
+        // geometry, and the pixel pointer; the return is the new
+        // surface id.
+        let pixels = [0x22u8; 200 * 150 * 4];
+        let (mock, r) = with_mock(&[3], |sys| {
+            sys.surface_submit(0, 100, 100, 200, 150, 7, &pixels)
+        });
+        assert_eq!(r, Ok(3));
+        let call = mock.last_call().unwrap();
+        assert_eq!(call.number, SYS_SURFACE_SUBMIT);
+        assert_eq!(call.a0, 0);
+        assert_eq!(call.a1, pack_surface_geom(100, 100, 200, 150, 7));
+        assert_eq!(call.a2, pixels.as_ptr() as u64);
+    }
+
+    #[test]
+    fn surface_submit_update_uses_the_given_id() {
+        // id != 0 updates: the id travels in a0, and the return
+        // is the same id back.
+        let pixels = [0u8; 4];
+        let (mock, r) = with_mock(&[3], |sys| sys.surface_submit(3, 0, 0, 1, 1, 0, &pixels));
+        assert_eq!(r, Ok(3));
+        assert_eq!(mock.last_call().unwrap().a0, 3);
+    }
+
+    #[test]
+    fn surface_submit_rejects_oversize_and_short_without_trapping() {
+        // Oversize geometry is local -EFBIG, a short pixel buffer
+        // is local -EINVAL, a zero-sized surface is local -EINVAL
+        // — no trap for a submit the kernel would reject anyway.
+        let pixels = [0u8; 10];
+        let big = [0u8; 4];
+        let (mock, r) = with_mock(&[], |sys| {
+            (
+                sys.surface_submit(0, 0, 0, 257, 10, 0, &big),
+                sys.surface_submit(0, 0, 0, 10, 257, 0, &big),
+                sys.surface_submit(0, 0, 0, 200, 150, 0, &pixels),
+                sys.surface_submit(0, 0, 0, 0, 10, 0, &big),
+            )
+        });
+        assert_eq!(
+            r,
+            (
+                Err(Error::FBIG),
+                Err(Error::FBIG),
+                Err(Error::INVAL),
+                Err(Error::INVAL),
+            )
+        );
+        assert!(mock.calls_for(SYS_SURFACE_SUBMIT).is_empty());
+    }
+
+    #[test]
+    fn surface_destroy_traps_with_the_id() {
+        let (mock, r) = with_mock(&[0], |sys| sys.surface_destroy(3));
+        assert_eq!(r, Ok(()));
+        let call = mock.last_call().unwrap();
+        assert_eq!(call.number, SYS_SURFACE_DESTROY);
+        assert_eq!(call.a0, 3);
+        assert_eq!((call.a1, call.a2), (0, 0));
+    }
+
+    #[test]
+    fn surface_read_traps_and_returns_the_byte_count() {
+        // A 64-byte buffer: the trap carries the id, the buffer
+        // pointer, and the length; the return is the bytes copied.
+        let mut buf = [0u8; 64];
+        let buf_ptr = buf.as_mut_ptr() as u64;
+        let (mock, r) = with_mock(&[64], |sys| sys.surface_read(3, &mut buf));
+        assert_eq!(r, Ok(64));
+        let call = mock.last_call().unwrap();
+        assert_eq!(call.number, SYS_SURFACE_READ);
+        assert_eq!((call.a0, call.a1, call.a2), (3, buf_ptr, 64));
+    }
+
+    #[test]
+    fn surface_read_zero_length_probes_for_the_size() {
+        // The probe: an empty buffer traps with length 0, and the
+        // return is the total bytes the surface needs (header +
+        // pixels) — no copy, no error.
+        let mut buf = [0u8; 0];
+        let (mock, r) = with_mock(&[SURFACE_HEADER_LEN as i64 + 200 * 150 * 4], |sys| {
+            sys.surface_read(3, &mut buf)
+        });
+        assert_eq!(r, Ok(SURFACE_HEADER_LEN + 200 * 150 * 4));
+        let call = mock.last_call().unwrap();
+        assert_eq!(call.number, SYS_SURFACE_READ);
+        assert_eq!((call.a0, call.a2), (3, 0));
+        // The header shape the probe size implies decodes — and
+        // carries the submitting pid as its owner (Desktop Phase
+        // 3, the click-to-focus target).
+        let header = SurfaceHeader::new(3, 100, 100, 200, 150, 7, 5);
+        assert_eq!(
+            surface_read_size(header.w, header.h),
+            SURFACE_HEADER_LEN + 200 * 150 * 4
+        );
+        assert_eq!(header.owner, 5);
+        assert_eq!(SURFACE_HEADER_LEN, 32);
+    }
+
+    #[test]
+    fn surface_read_errors_surface_as_typed_errors() {
+        // -ESRCH (unknown id) and -EPERM (non-compositor).
+        let mut buf = [0u8; 64];
+        let (_mock, r) = with_mock(&[-3, -1], |sys| {
+            (
+                sys.surface_read(99, &mut buf),
+                sys.surface_read(3, &mut buf),
+            )
+        });
+        assert_eq!(r, (Err(Error::SRCH), Err(Error::PERM)));
+    }
+
+    #[test]
+    fn focus_set_traps_with_the_pid() {
+        // Desktop Phase 3: the trap carries the pid in a0 and
+        // nothing else; 0 is the clear. -ESRCH surfaces as the
+        // typed error.
+        let (mock, r) = with_mock(&[0], |sys| sys.focus_set(5));
+        assert_eq!(r, Ok(()));
+        let call = mock.last_call().unwrap();
+        assert_eq!(call.number, SYS_FOCUS_SET);
+        assert_eq!(call.a0, 5);
+        assert_eq!((call.a1, call.a2), (0, 0));
+        let (_mock, r) = with_mock(&[-3], |sys| sys.focus_set(99));
+        assert_eq!(r, Err(Error::SRCH));
+        let (mock, r) = with_mock(&[0], |sys| sys.focus_set(0));
+        assert_eq!(r, Ok(()));
+        assert_eq!(mock.last_call().unwrap().a0, 0);
+    }
+
+    #[test]
+    fn task_list_traps_with_pointer_and_byte_length() {
+        // Desktop Phase 3: the trap carries the TaskInfo buffer's
+        // pointer in a0 and its BYTE length in a1 (four entries
+        // is 4 * 24 = 96 bytes); the return is the entry count.
+        let mut buf = [TaskInfo::default(); 4];
+        let buf_ptr = buf.as_mut_ptr() as u64;
+        let (mock, r) = with_mock(&[3], |sys| sys.task_list(&mut buf));
+        assert_eq!(r, Ok(3));
+        let call = mock.last_call().unwrap();
+        assert_eq!(call.number, SYS_TASK_LIST);
+        assert_eq!((call.a0, call.a1, call.a2), (buf_ptr, 96, 0));
+        // An empty buffer traps with length 0 and returns 0.
+        let mut empty = [TaskInfo::default(); 0];
+        let (_mock, r) = with_mock(&[0], |sys| sys.task_list(&mut empty));
+        assert_eq!(r, Ok(0));
     }
 }

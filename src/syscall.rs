@@ -19,6 +19,15 @@
 //! | 1001   | msg_send | `msg_send(dst_pid, buf, len)` (Batch 12) |
 //! | 1002   | msg_recv | `msg_recv(buf, len)` — blocks (Batch 12) |
 //! | 1003   | msg_try_recv | `msg_try_recv(buf, len)` — `-EAGAIN` (Batch 12) |
+//! | 1004   | ping | `ping(target)` — ICMP echo RTT in ms (Phase 7) |
+//! | 1005   | input_poll | `input_poll(buf, len)` — 1 when one input event was delivered, `-EAGAIN` when the queue is empty (Desktop Phase 1) |
+//! | 1006   | fb_takeover | `fb_takeover()` — register this task as the compositor (Desktop Phase 2) |
+//! | 1007   | fb_blit | `fb_blit(buf, len, packed_rect)` — copy a Bgr rect into the framebuffer and flush it (Desktop Phase 2) |
+//! | 1008   | surface_submit | `surface_submit(id, packed_geom, buf)` — submit/update a relay surface (Desktop Phase 2) |
+//! | 1009   | surface_destroy | `surface_destroy(id)` — destroy your own surface (Desktop Phase 2) |
+//! | 1010   | surface_read | `surface_read(id, buf, len)` — compositor-only read of one surface (Desktop Phase 2) |
+//! | 1011   | focus_set | `focus_set(pid)` — set the keyboard-focus pid, 0 clears it (Desktop Phase 3) |
+//! | 1012   | task_list | `task_list(buf, len)` — fill `buf` with `TaskInfo` entries, returns the count (Desktop Phase 3) |
 //!
 //! The kernel returns a negative errno (`-9`, `-22`, `-38`, …) on
 //! error; [`Error::from_raw`] turns that into a typed error and the
@@ -39,12 +48,17 @@ use alloc::vec::Vec;
 /// kernel and `rustos-process` (Batch 12). A second definition
 /// here is how a drift silently breaks every userspace program.
 pub use rustos_syscall::{
-    syscall_name, ALL_SYSCALLS, ERR_AGAIN, ERR_BADF, ERR_FAULT, ERR_HOSTUNREACH, ERR_INVAL,
-    ERR_IO, ERR_ISDIR, ERR_MFILE, ERR_NOENT, ERR_NOSPC, ERR_NOSYS, ERR_NOTDIR, ERR_SRCH,
-    ERR_TIMEDOUT, FD_STDERR, FD_STDIN, FD_STDOUT, O_APPEND, O_CREAT, O_DIRECTORY, O_RDONLY,
-    O_RDWR, O_TRUNC, O_WRONLY, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_MSG_RECV, SYS_MSG_SEND,
-    SYS_MSG_TRY_RECV, SYS_OPEN, SYS_PING, SYS_READ, SYS_SPAWN, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
-    SYS_YIELD,
+    pack_blit_rect, pack_surface_geom, surface_read_size, unpack_blit_rect, unpack_surface_geom,
+    syscall_name, SurfaceHeader, ALL_SYSCALLS, DISPLAY_HEIGHT, DISPLAY_WIDTH, ERR_AGAIN,
+    ERR_BADF, ERR_BUSY, ERR_FAULT, ERR_FBIG, ERR_HOSTUNREACH, ERR_INVAL, ERR_IO, ERR_ISDIR,
+    ERR_MFILE, ERR_NOENT, ERR_NOSPC, ERR_NOSYS, ERR_NOTDIR, ERR_PERM, ERR_SRCH, ERR_TIMEDOUT,
+    FB_BLIT_MAX_PIXELS, FD_STDERR, FD_STDIN, FD_STDOUT, INPUT_EVENT_LEN, INPUT_KIND_KEYBOARD,
+    INPUT_KIND_MOUSE, INPUT_KIND_UNKNOWN, InputEvent, MAX_SURFACES, MAX_SURFACE_H,
+    MAX_SURFACE_W, O_APPEND, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    SURFACE_HEADER_LEN, SYS_CLOSE, SYS_EXIT, SYS_FB_BLIT, SYS_FB_TAKEOVER, SYS_FOCUS_SET, SYS_GETPID,
+    SYS_INPUT_POLL, SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_PING, SYS_READ,
+    SYS_SPAWN, SYS_SURFACE_DESTROY, SYS_SURFACE_READ, SYS_SURFACE_SUBMIT, SYS_TASK_LIST, SYS_UPTIME, SYS_WAIT,
+    SYS_WRITE, SYS_YIELD, TASK_INFO_LEN, TaskInfo,
 };
 
 /// A kernel error, as a positive errno number (Linux-compatible).
@@ -92,9 +106,17 @@ impl Error {
     pub const HOSTUNREACH: Error = Error(113);
     /// ECHILD: no child processes.
     pub const CHILD: Error = Error(10);
+    /// EPERM: operation not permitted (Desktop Phase 2: a
+    /// non-compositor calling `fb_blit` / `surface_read`, or a
+    /// task touching another task's surface).
+    pub const PERM: Error = Error(1);
     /// ESRCH: no such process (a `msg_send` to an unknown or dead
     /// pid — Batch 12).
     pub const SRCH: Error = Error(3);
+    /// EBUSY: device or resource busy (Desktop Phase 2: a second
+    /// task calling `fb_takeover` while a compositor is
+    /// registered).
+    pub const BUSY: Error = Error(16);
     /// ENAMETOOLONG: file name too long.
     pub const NAMETOOLONG: Error = Error(36);
 
@@ -120,6 +142,7 @@ impl Error {
     /// Short errno name, or `"EUNKNOWN"` for codes we have no name for.
     pub fn name(self) -> &'static str {
         match self.0 {
+            1 => "EPERM",
             2 => "ENOENT",
             3 => "ESRCH",
             4 => "EINTR",
@@ -129,6 +152,7 @@ impl Error {
             11 => "EAGAIN",
             12 => "ENOMEM",
             14 => "EFAULT",
+            16 => "EBUSY",
             20 => "ENOTDIR",
             21 => "EISDIR",
             22 => "EINVAL",
@@ -667,7 +691,20 @@ mod tests {
         assert_eq!(SYS_MSG_TRY_RECV, 1003);
         // Phase 7 (RISC-V port): ping takes the next slot.
         assert_eq!(SYS_PING, 1004);
-        assert_eq!(ALL_SYSCALLS.len(), 14);
+        // Desktop Phase 1: input_poll takes the next slot.
+        assert_eq!(SYS_INPUT_POLL, 1005);
+        // Desktop Phase 2: the compositor calls take the next
+        // five slots.
+        assert_eq!(SYS_FB_TAKEOVER, 1006);
+        assert_eq!(SYS_FB_BLIT, 1007);
+        assert_eq!(SYS_SURFACE_SUBMIT, 1008);
+        assert_eq!(SYS_SURFACE_DESTROY, 1009);
+        assert_eq!(SYS_SURFACE_READ, 1010);
+        // Desktop Phase 3: focus + task list take the next two
+        // slots.
+        assert_eq!(SYS_FOCUS_SET, 1011);
+        assert_eq!(SYS_TASK_LIST, 1012);
+        assert_eq!(ALL_SYSCALLS.len(), 22);
         let mut prev = 0u64;
         for (i, (n, name)) in ALL_SYSCALLS.iter().enumerate() {
             assert_eq!(syscall_name(*n), *name);

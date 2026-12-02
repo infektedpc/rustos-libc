@@ -65,10 +65,14 @@ pub use fmt::{format_printf, printf_to, IntoPrintfArg, PrintfArg};
 pub use io::{Syscalls, O_APPEND, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
 pub use start::{heap_free_bytes, heap_ready, init_runtime, start, StartInfo};
 pub use syscall::{
-    check, Error, Int80Backend, MockBackend, RealBackend, Result, SyscallBackend, default_backend,
-    SyscallCall, ALL_SYSCALLS, FD_STDERR, FD_STDIN, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID,
+    check, Error, InputEvent, Int80Backend, MockBackend, RealBackend, Result, SyscallBackend,
+    default_backend, SyscallCall, ALL_SYSCALLS, DISPLAY_HEIGHT, DISPLAY_WIDTH, FD_STDERR,
+    FD_STDIN, FD_STDOUT, INPUT_EVENT_LEN, INPUT_KIND_KEYBOARD, INPUT_KIND_MOUSE,
+    INPUT_KIND_UNKNOWN, MAX_SURFACES, MAX_SURFACE_H, MAX_SURFACE_W, SURFACE_HEADER_LEN,
+    SurfaceHeader, SYS_CLOSE, SYS_EXIT, SYS_FB_BLIT, SYS_FB_TAKEOVER, SYS_FOCUS_SET, SYS_GETPID, SYS_INPUT_POLL,
     SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_PING, SYS_READ, SYS_SPAWN,
-    SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    SYS_SURFACE_DESTROY, SYS_SURFACE_READ, SYS_SURFACE_SUBMIT, SYS_TASK_LIST, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
+    SYS_YIELD, TASK_INFO_LEN, TaskInfo,
 };
 
 /// Convenience re-exports so userspace programs need only this
